@@ -2,7 +2,11 @@
 set -euo pipefail
 
 # Configuration
-SING_BOX_VERSION="${SING_BOX_VERSION:-1.11.4}"
+# Set SING_BOX_CHANNEL="testing" (default) to always track the newest
+# prerelease (alpha/beta/rc) on GitHub Releases, or set SING_BOX_VERSION to pin
+# a specific version (e.g. "1.15.0-alpha.16").
+SING_BOX_CHANNEL="${SING_BOX_CHANNEL:-testing}"
+SING_BOX_VERSION="${SING_BOX_VERSION:-}"
 WORK_DIR="rule-set"
 PARALLEL_JOBS="${PARALLEL_JOBS:-8}"
 
@@ -112,15 +116,67 @@ RULES=(
     ["ublock-badware"]="https://adguardteam.github.io/HostlistsRegistry/assets/filter_50.txt"
 )
 
+# Resolve latest sing-box release tag from GitHub Releases API.
+# When SING_BOX_CHANNEL="testing", pick the newest prerelease/testing tag
+# (alpha/beta/rc) instead of /releases/latest (stable only).
+resolve_sing_box_version() {
+    local -a curl_opts=(-fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30
+        -H "Accept: application/vnd.github+json"
+        -A "Mozilla/5.0 (dns-blocklists-sing-box)")
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        curl_opts+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    fi
+
+    if [ "$SING_BOX_CHANNEL" = "testing" ]; then
+        local json tag
+        json=$(curl "${curl_opts[@]}" "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30" 2>/dev/null) || return 1
+        if command -v jq >/dev/null 2>&1; then
+            tag=$(printf '\%s' "$json" | jq -r '
+                [.[] | select(.draft == false)
+                 | select(.prerelease == true or (.tag_name | test("-(alpha|beta|rc|testing)"; "i")))]
+                | first
+                | .tag_name // empty
+            ' 2>/dev/null)
+        else
+            tag=$(printf '\%s' "$json" \
+                | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' \
+                | sed -E 's/.*"v?([^"]+)".*/\1/' \
+                | grep -iE -- '-(alpha|beta|rc|testing)' \
+                | head -n1)
+        fi
+        tag="${tag#v}"
+        [ -n "$tag" ] && printf '\%s\n' "$tag"
+    else
+        local tag
+        tag=$(curl "${curl_opts[@]}" "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' \
+            | head -n1)
+        [ -n "$tag" ] && printf '\%s\n' "$tag"
+    fi
+}
+
+if [ -z "$SING_BOX_VERSION" ]; then
+    latest_ver=$(resolve_sing_box_version || true)
+    if [ -n "$latest_ver" ]; then
+        SING_BOX_VERSION="$latest_ver"
+    elif [ -x "./sing-box" ]; then
+        local_ver=$(./sing-box version 2>/dev/null | awk '/version/ {print $3; exit}')
+        [ -n "$local_ver" ] && SING_BOX_VERSION="$local_ver"
+    fi
+    if [ -z "$SING_BOX_VERSION" ]; then
+        echo "Error: Failed to resolve latest sing-box (${SING_BOX_CHANNEL}) version from GitHub."
+        exit 1
+    fi
+fi
+
 # 1. Download sing-box if missing, or if the local binary is a different version
-# than $SING_BOX_VERSION -- an `-x` check alone means bumping the version keeps
-# silently using the stale binary (CI is safe via the cache key, local runs are not).
+# than $SING_BOX_VERSION.
 need_sing_box=1
 if [ -x "./sing-box" ] && ./sing-box version 2>/dev/null | grep -qF "$SING_BOX_VERSION"; then
     need_sing_box=0
 fi
 if [ "$need_sing_box" -eq 1 ]; then
-    echo "Downloading sing-box v${SING_BOX_VERSION}..."
+    echo "Downloading sing-box v${SING_BOX_VERSION} (${SING_BOX_CHANNEL})..."
     ARCH=$(uname -m)
     case $ARCH in
         x86_64)  SB_ARCH="amd64" ;;
@@ -129,212 +185,4 @@ if [ "$need_sing_box" -eq 1 ]; then
     esac
 
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
-        "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${SB_ARCH}.tar.gz" \
-        | tar -xz
-
-    if [ -f "sing-box-${SING_BOX_VERSION}-linux-${SB_ARCH}/sing-box" ]; then
-        mv "sing-box-${SING_BOX_VERSION}-linux-${SB_ARCH}/sing-box" .
-        rm -rf "sing-box-${SING_BOX_VERSION}-linux-${SB_ARCH}"
-        chmod +x sing-box
-    else
-        echo "Error: Failed to download or extract sing-box."
-        exit 1
-    fi
-fi
-
-SING_BOX="$(pwd)/sing-box"
-
-# 2. Per-rule worker: download -> validate -> convert -> atomic replace.
-# On any failure, the previous .srs is left untouched.
-# Each call appends one TSV row to $STATS_FILE so the release body can show
-# upstream-line vs. output-domain counts (= conversion ratio).
-process_rule() {
-    local name="$1"
-    local url="$2"
-    local tmp_txt="${TMP_DIR}/${name}.txt"
-    local tmp_srs="${TMP_DIR}/${name}.srs"
-    local out_srs="${WORK_DIR}/${name}.srs"
-    local src_count=0 dst_count=0 count_known=0
-
-    # Atomic small-line append; xargs -P workers won't tear each other's rows
-    # because printf is a builtin (a single write() call) and O_APPEND makes the
-    # seek-to-end + write atomic for regular files on Linux.
-    record() {
-        printf '%s\t%d\t%d\t%s\t%s\n' "$name" "$src_count" "$dst_count" "$1" "${2-}" >> "$STATS_FILE"
-    }
-
-    if ! curl -fsSL --compressed --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 180 \
-            -A "Mozilla/5.0 (dns-blocklists-sing-box)" \
-            -o "$tmp_txt" "$url"; then
-        echo "[FAIL] download: $name"
-        record fail download
-        return 1
-    fi
-
-    local size
-    size=$(wc -c <"$tmp_txt")
-    if [ "$size" -lt 256 ]; then
-        echo "[FAIL] response too small (${size}B): $name"
-        record fail too-small
-        return 1
-    fi
-    if head -c 512 "$tmp_txt" | grep -qiE '<(html|!doctype)'; then
-        echo "[FAIL] HTML response: $name"
-        record fail html-response
-        return 1
-    fi
-
-    # Count source rule-like lines: skip blanks, hosts/plain comments (#),
-    # AdBlock-Plus comments (!), and ABP headers ([Adblock Plus 2.0]).
-    # `grep -c` prints 0 *and* exits 1 when nothing matches, so `|| echo 0` used
-    # to append a second line ("0\n0") and break the %d in record(). `[` is kept
-    # outside the bracket expression too: inside brackets a backslash is literal,
-    # so `[#!\[]` also skipped lines starting with a backslash.
-    src_count=$(grep -cvE '^[[:space:]]*([#!]|\[|$)' "$tmp_txt" 2>/dev/null) || true
-    src_count=${src_count:-0}
-
-    # Normalize hosts-file IPs to 0.0.0.0. sing-box's adguard converter only
-    # recognises hosts entries with a 0.0.0.0 prefix; sources like AdAway and
-    # Frellwit's Swedish Hosts use 127.0.0.1 / ::1, which would otherwise be
-    # silently dropped as "invalid domain" leaving an empty rule-set.
-    if sed -E 's/^[[:space:]]*(127\.0\.0\.1|0\.0\.0\.0|::1|::)[[:space:]]+/0.0.0.0 /' \
-           "$tmp_txt" > "${tmp_txt}.norm" 2>/dev/null; then
-        mv -f "${tmp_txt}.norm" "$tmp_txt"
-    fi
-
-    local convert_log="${TMP_DIR}/${name}.convert.err"
-    if ! timeout 180 "$SING_BOX" rule-set convert --type adguard \
-            --output "$tmp_srs" "$tmp_txt" >/dev/null 2>"$convert_log"; then
-        local reason
-        reason=$(head -n1 "$convert_log" | tr -d '\r' | cut -c1-200)
-        echo "[FAIL] convert: $name -- ${reason:-timeout/unknown}"
-        record fail convert
-        return 1
-    fi
-
-    if [ ! -s "$tmp_srs" ]; then
-        echo "[FAIL] empty srs: $name"
-        record fail empty-srs
-        return 1
-    fi
-
-    # Count output DNS entries. Two paths because sing-box's adguard converter
-    # emits two different .srs flavours and `decompile` only reverses one:
-    #   - hosts / plain-domain inputs → standard sing-box rules → decompile + jq
-    #   - ABP "||domain^" inputs      → binary AdGuard rules    → decompile
-    #     errors out, so we parse `parsed rules: X/Y` from the converter log
-    #     (sing-box only emits this summary for the ABP branch).
-    # $count_known records whether *either* path produced a number, so a
-    # dst_count of 0 can be told apart from "could not count". Unknown never
-    # blocks publication; the rate column just shows "—".
-    local tmp_json="${TMP_DIR}/${name}.json"
-    local n
-    if command -v jq >/dev/null 2>&1 \
-            && "$SING_BOX" rule-set decompile --output "$tmp_json" "$tmp_srs" 2>/dev/null \
-            && [ -s "$tmp_json" ]; then
-        # Type-tolerant on purpose: sing-box marshals a single-element list as a
-        # bare string, which the old `(.domain // []) + ...` could not add.
-        if n=$(jq '[.rules[]? | (.domain, .domain_suffix, .domain_keyword, .domain_regex)
-                    | if type == "array" then length
-                      elif type == "string" then 1
-                      else 0 end] | add // 0' "$tmp_json" 2>/dev/null) && [ -n "$n" ]; then
-            dst_count="$n"
-            count_known=1
-        fi
-    fi
-    if [ "$dst_count" -eq 0 ]; then
-        local parsed_x
-        parsed_x=$(grep -oE 'parsed rules: [0-9]+/[0-9]+' "$convert_log" 2>/dev/null \
-                   | head -n1 \
-                   | sed 's|parsed rules: \([0-9]*\)/.*|\1|')
-        if [ -n "$parsed_x" ]; then
-            dst_count="$parsed_x"
-            count_known=1
-        fi
-    fi
-
-    # A .srs holding a valid header but zero domains is still a non-empty file,
-    # so the `-s` check above cannot catch it. Publishing one silently wipes a
-    # working rule-set (exactly the failure mode the 127.0.0.1 normalisation
-    # above was added for). Refuse it and keep the previous .srs instead.
-    if [ "$count_known" -eq 1 ] && [ "$dst_count" -eq 0 ]; then
-        echo "[FAIL] zero domains after convert: $name"
-        record fail zero-domains
-        return 1
-    fi
-
-    mv -f "$tmp_srs" "$out_srs"
-    echo "[ OK ] $name  (src=$src_count dst=$dst_count)"
-    record ok
-}
-export -f process_rule
-export TMP_DIR WORK_DIR SING_BOX STATS_FILE
-
-# 3. Run in parallel via xargs. Each invocation gets one name + url.
-echo "Processing ${#RULES[@]} rules with parallelism ${PARALLEL_JOBS}..."
-feed_file="${TMP_DIR}/_feed"
-for name in "${!RULES[@]}"; do
-    printf '%s\n%s\n' "$name" "${RULES[$name]}"
-done > "$feed_file"
-
-# Authoritative list of rule names for this run. The CI publish step diffs the
-# rule-set branch against it to retire .srs files no longer produced here.
-printf '%s\n' "${!RULES[@]}" | sort > "$RULE_NAMES"
-
-# xargs exits non-zero if any child failed; we tolerate individual failures.
-set +e
-# -d '\n': the feed is one field per line, and xargs' default parsing would
-# otherwise interpret quotes and backslashes inside a URL.
-xargs -d '\n' -n 2 -P "$PARALLEL_JOBS" -a "$feed_file" \
-    bash -c 'process_rule "$1" "$2"' _
-xargs_rc=$?
-set -e
-
-# Counted from the stats file rather than from *.srs on disk: a local re-run
-# keeps earlier runs' outputs around, which used to inflate this number.
-ok_count=$(grep -c "$(printf '\tok\t')" "$STATS_FILE" 2>/dev/null) || true
-echo "All rules processed. ${ok_count:-0}/${#RULES[@]} rules OK (xargs rc=${xargs_rc})."
-
-# 4. Build the Markdown release body from $STATS_FILE so the Releases page
-# shows the per-rule conversion ratio. The workflow uses this via `body_path`.
-{
-    cat <<'PREAMBLE_EOF'
-Auto-updated rules based on popular DNS blocklists.
-PREAMBLE_EOF
-    printf 'Updated on: %s UTC\n\n' "$(date -u +%Y-%m-%d)"
-    cat <<'BODY_EOF'
-## Conversion stats
-
-`Source` counts non-blank, non-comment lines in the upstream file. `Output` counts DNS entries (`domain` / `domain_suffix` / `domain_keyword` / `domain_regex`) in the resulting `.srs`. The ratio shows how many upstream entries sing-box's adguard converter retained — cosmetic / browser-only rules are dropped, so EasyList-style sources show lower ratios than pure DNS lists.
-
-| Rule | Source | Output | Conversion |
-| --- | ---: | ---: | ---: |
-BODY_EOF
-    sort -k1,1 "$STATS_FILE" | awk -F'\t' '
-        $4 == "ok" {
-            rate = "—"
-            if ($2 > 0 && $3 > 0) rate = sprintf("%.1f%%", ($3 / $2) * 100)
-            ok_rows[ok_count++] = sprintf("| `%s.srs` | %d | %d | %s |", $1, $2, $3, rate)
-            ok_src += $2; ok_dst += $3
-        }
-        $4 == "fail" {
-            fail_rows[fail_count++] = sprintf("| `%s.srs` | %s |", $1, $5)
-        }
-        END {
-            for (i = 0; i < ok_count; i++) print ok_rows[i]
-            if (ok_count > 0) {
-                t_rate = (ok_src > 0 && ok_dst > 0) ? sprintf("%.1f%%", (ok_dst / ok_src) * 100) : "—"
-                printf "| **Total** | **%d** | **%d** | **%s** |\n", ok_src, ok_dst, t_rate
-            }
-            if (fail_count > 0) {
-                print ""
-                print "### Failed today"
-                print ""
-                print "| Rule | Reason |"
-                print "| --- | --- |"
-                for (i = 0; i < fail_count; i++) print fail_rows[i]
-            }
-        }
-    '
-} > "$RELEASE_BODY"
-echo "Wrote release body to $RELEASE_BODY"
+        "
