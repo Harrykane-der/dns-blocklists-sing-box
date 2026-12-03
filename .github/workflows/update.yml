@@ -2,7 +2,7 @@ name: Update Rules
 
 on:
   schedule:
-    - cron: '0 */4 * * *' # Runs at 02:00 UTC every day
+    - cron: '0 */4 * * *' # Runs every 4 hours
   workflow_dispatch: # Allows manual trigger
 
 permissions:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SING_BOX_VERSION: "1.11.4"
+  SING_BOX_CHANNEL: "testing"
 
 jobs:
   build:
@@ -26,16 +26,41 @@ jobs:
       - name: Get Date
         run: echo "DATE=$(date -u +%Y.%m.%d)" >> $GITHUB_ENV
 
+      - name: Resolve latest sing-box testing version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SING_BOX_CHANNEL: ${{ env.SING_BOX_CHANNEL }}
+        run: |
+          tag=$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -A "Mozilla/5.0 (dns-blocklists-sing-box)" \
+            "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30" \
+            | jq -r '
+                [.[] | select(.draft == false)
+                 | select(.prerelease == true or (.tag_name | test("-(alpha|beta|rc|testing)"; "i")))]
+                | first
+                | .tag_name // empty
+              ' | sed 's/^v//')
+          if [ -z "$tag" ]; then
+            echo "Error: Failed to resolve latest sing-box ${SING_BOX_CHANNEL} version."
+            exit 1
+          fi
+          echo "RESOLVED_SING_BOX_VERSION=${tag}" >> $GITHUB_ENV
+          echo "Resolved sing-box ${SING_BOX_CHANNEL} version: ${tag}"
+
       - name: Cache sing-box binary
         id: cache-sing-box
         uses: actions/cache@v6
         with:
           path: sing-box
-          key: sing-box-${{ env.SING_BOX_VERSION }}-linux-amd64
+          key: sing-box-${{ env.SING_BOX_CHANNEL }}-${{ env.RESOLVED_SING_BOX_VERSION }}-linux-amd64
 
       - name: Run Update Script
         env:
-          SING_BOX_VERSION: ${{ env.SING_BOX_VERSION }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SING_BOX_CHANNEL: ${{ env.SING_BOX_CHANNEL }}
+          SING_BOX_VERSION: ${{ env.RESOLVED_SING_BOX_VERSION }}
           PARALLEL_JOBS: "8"
         run: |
           chmod +x update.sh
@@ -96,6 +121,7 @@ jobs:
           name: Rules ${{ env.DATE }}
           files: publish/*.srs
           body_path: conversion-stats.md
+          allow_updates: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
