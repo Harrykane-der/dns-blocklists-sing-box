@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Configuration
-SING_BOX_VERSION="${SING_BOX_VERSION:-1.11.4}"
+SING_BOX_VERSION="${SING_BOX_VERSION:-1.15.0-alpha16}"
 WORK_DIR="rule-set"
 PARALLEL_JOBS="${PARALLEL_JOBS:-8}"
 
