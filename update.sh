@@ -21,6 +21,8 @@ RULE_NAMES="${RULE_NAMES:-rule-names.txt}"
 # URLs for DNS Blocklists (AdGuard Home / domain list format).
 declare -A RULES
 RULES=(
+    # Harrykane-der
+    ["adblock"]="https://github.com/Harrykane-der/AdRules/raw/refs/heads/main/dns.txt"
     # HaGeZi Multi-Purpose
     ["hagezi-light"]="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt"
     ["hagezi-normal"]="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/multi.txt"
