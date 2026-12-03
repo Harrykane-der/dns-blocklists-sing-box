@@ -2,7 +2,7 @@ name: Update Rules
 
 on:
   schedule:
-    - cron: '0 2 * * *' # Runs at 02:00 UTC every day
+    - cron: '0 */4 * * *' # Runs at 02:00 UTC every day
   workflow_dispatch: # Allows manual trigger
 
 permissions:
