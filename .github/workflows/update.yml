@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SING_BOX_VERSION: "1.11.4"
+  SING_BOX_VERSION: "1.15.0-alpha16"
 
 jobs:
   build:
