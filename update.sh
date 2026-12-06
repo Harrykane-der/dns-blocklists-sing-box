@@ -26,7 +26,7 @@ RULE_NAMES="${RULE_NAMES:-rule-names.txt}"
 declare -A RULES
 RULES=(
     # Harrykane-der
-    ["adblock"]="https://github.com/Harrykane-der/AdRules/raw/refs/heads/main/dns.txt"
+    ["adblock"]="https://github.com/Harrykane-der/AdGuard-Rule/raw/refs/heads/main/rule/all.txt"
     # HaGeZi Multi-Purpose
     ["hagezi-light"]="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt"
     ["hagezi-normal"]="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/multi.txt"
